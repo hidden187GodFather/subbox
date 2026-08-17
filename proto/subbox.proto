@@ -1,0 +1,208 @@
+// gRPC contract between subbox microservices.
+// Shared source of truth for all regions.
+//
+// Architecture:
+//   dc-eu: tg-bot, web-server (clients)
+//   dc-ru: api-server (business logic + JWT + personal data),
+//          db-server (raw SQL), PostgreSQL
+//
+// tg-bot and web-server ONLY talk to api-server.
+// api-server is the single gateway to db-server and personal data.
+
+syntax = "proto3";
+
+package subbox.v1;
+
+// ============================================================
+// api-server — business logic layer.
+// Sits between clients (tg-bot, web-server in dc-eu) and db-server (dc-ru).
+// Handles: JWT issuance/validation, personal data, subscriptions.
+// tg-bot and web-server NEVER touch db-server directly.
+// ============================================================
+
+service ApiService {
+  // --- Auth / JWT ---
+  // tg-bot calls this after /start to get a JWT for the user.
+  // The JWT is passed to web-server via referral/auth links.
+  rpc IssueJwt (IssueJwtRequest) returns (JwtResponse);
+  // web-server calls this on every authenticated request to verify
+  // the JWT and fetch the user's profile + subscription state.
+  rpc ValidateJwt (ValidateJwtRequest) returns (AuthContext);
+
+  // --- User profile (personal data) ---
+  rpc GetProfile (GetProfileRequest) returns (Profile);
+  rpc UpdateProfile (UpdateProfileRequest) returns (Profile);
+
+  // --- Subscriptions ---
+  rpc GetSubscription (GetSubscriptionRequest) returns (Subscription);
+  rpc ActivateSubscription (ActivateSubscriptionRequest) returns (Subscription);
+
+  // --- Referrals ---
+  rpc CreateReferral (CreateReferralRequest) returns (Referral);
+  rpc ResolveReferral (ResolveReferralRequest) returns (Referral);
+
+  // --- Content ---
+  rpc ListContent (ListContentRequest) returns (ContentList);
+
+  // --- Telegram user registration ---
+  rpc RegisterTelegramUser (RegisterTelegramUserRequest) returns (User);
+}
+
+// ============================================================
+// db-server — raw data access layer (internal).
+// Only api-server calls this. Runs in dc-ru next to PostgreSQL.
+// ============================================================
+
+service DbService {
+  rpc GetUser (GetUserRequest) returns (User);
+  rpc CreateUser (CreateUserRequest) returns (User);
+  rpc UpdateSubscription (UpdateSubscriptionRequest) returns (Subscription);
+  rpc GetSubscription (GetSubscriptionDbRequest) returns (Subscription);
+  rpc CreateReferral (CreateReferralRequest) returns (Referral);
+  rpc ResolveReferral (ResolveReferralRequest) returns (Referral);
+  rpc ListContent (ListContentRequest) returns (ContentList);
+}
+
+// ============================================================
+// Health
+// ============================================================
+
+service Health {
+  rpc Check (HealthCheckRequest) returns (HealthCheckResponse);
+}
+
+// ============================================================
+// Common messages
+// ============================================================
+
+message User {
+  string id          = 1;  // UUID
+  string telegram_id = 2;
+  string username    = 3;
+  string created_at  = 4;  // RFC3339
+}
+
+message Subscription {
+  string user_id    = 1;
+  string plan       = 2;  // "free" | "pro" | "vip"
+  string status     = 3;  // "active" | "expired" | "pending"
+  string expires_at = 4;  // RFC3339
+}
+
+message Referral {
+  string code              = 1;
+  string referrer_id       = 2;
+  string created_at        = 3;
+  string resolved_user_id  = 4;
+}
+
+message Content {
+  string id         = 1;
+  string title      = 2;
+  string body       = 3;
+  string created_at = 4;
+  string tier       = 5;  // "free" | "pro" | "vip"
+}
+
+// ============================================================
+// ApiService request/response messages
+// ============================================================
+
+// --- JWT ---
+
+message IssueJwtRequest {
+  string telegram_id = 1;
+}
+message JwtResponse {
+  string token      = 1;  // JWT string
+  int64  expires_at = 2;  // unix timestamp
+}
+message ValidateJwtRequest {
+  string token = 1;
+}
+// AuthContext — what web-server gets after JWT validation.
+// Contains user identity + subscription state. This is the
+// "session" object that web-server uses for rendering.
+message AuthContext {
+  User         user         = 1;
+  Subscription subscription = 2;
+  bool         is_valid     = 3;
+}
+
+// --- Profile (personal data) ---
+
+message GetProfileRequest {
+  string user_id = 1;
+}
+message Profile {
+  string user_id    = 1;
+  string telegram_id = 2;
+  string username   = 3;
+  string email      = 4;  // optional, user-provided
+  string created_at = 5;
+  string plan       = 6;  // current plan (denormalized for convenience)
+}
+message UpdateProfileRequest {
+  string user_id  = 1;
+  string email    = 2;  // empty = no change
+  string username = 3;  // empty = no change
+}
+
+// --- Subscriptions (via api-server) ---
+
+message GetSubscriptionRequest {
+  string user_id = 1;
+}
+message ActivateSubscriptionRequest {
+  string user_id = 1;
+  string plan    = 2;
+  int32  days    = 3;
+}
+
+// --- Telegram registration ---
+
+message RegisterTelegramUserRequest {
+  string telegram_id = 1;
+  string username    = 2;
+}
+
+// ============================================================
+// DbService request messages (internal — api-server only)
+// ============================================================
+
+message GetUserRequest {
+  string telegram_id = 1;
+}
+message CreateUserRequest {
+  string telegram_id = 1;
+  string username    = 2;
+}
+message UpdateSubscriptionRequest {
+  string user_id  = 1;
+  string plan     = 2;
+  int32  days     = 3;
+}
+message GetSubscriptionDbRequest {
+  string user_id = 1;
+}
+message CreateReferralRequest {
+  string referrer_id = 1;
+}
+message ResolveReferralRequest {
+  string code = 1;
+}
+message ListContentRequest {
+  string user_id = 1;
+}
+message ContentList {
+  repeated Content items = 1;
+}
+
+// ============================================================
+// Health
+// ============================================================
+
+message HealthCheckRequest {}
+message HealthCheckResponse {
+  string status = 1;  // "serving" | "not_serving"
+}

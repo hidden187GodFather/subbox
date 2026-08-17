@@ -1,0 +1,19 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Tauri / Android (генерируется tauri-cli)
+/android/gen/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# Локальные секреты (не публиковать!)
+.env
+.env.*
+*.local

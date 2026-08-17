@@ -1,0 +1,33 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Subbox",
+  "version": "0.1.0",
+  "identifier": "com.subbox.app",
+  "build": {
+    "frontendDist": "../crates/web-server/templates",
+    "devUrl": "http://localhost:8080",
+    "beforeDevCommand": "",
+    "beforeBuildCommand": ""
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Subbox",
+        "width": 420,
+        "height": 900,
+        "resizable": true,
+        "url": "https://subbox.example.com"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' https: data:; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}
