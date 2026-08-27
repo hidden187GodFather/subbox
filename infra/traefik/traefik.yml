@@ -1,0 +1,52 @@
+# Traefik v3 — статическая конфигурация (edge, dc-eu).
+# Провайдер: Consul Catalog — сервисы и их теги читаются из Consul автоматически.
+# Файл монтируется в контейнер: /etc/traefik/traefik.yml (см. infra/jobs/traefik.nomad).
+
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: le
+
+  # Dashboard — НЕ публиковать наружу; доступ только с localhost/VPN.
+  traefik-ep:
+    address: ":8081"
+
+providers:
+  consulCatalog:
+    exposedByDefault: false
+    prefix: "traefik"
+    endpoint:
+      address: "127.0.0.1:8500"
+      # prod (ACL включён): добавить token из Vault
+
+certificatesResolvers:
+  le:
+    acme:
+      email: admin@example.com      # ← заменить на реальный
+      storage: /acme.json           # том контейнера, chmod 600 на хосте
+      httpChallenge:
+        entryPoint: web
+
+api:
+  dashboard: true
+  insecure: false
+
+log:
+  level: INFO
+  filePath: ""                      # stdout -> docker logs
+
+accessLog: {}

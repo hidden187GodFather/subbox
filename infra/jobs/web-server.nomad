@@ -30,6 +30,15 @@ job "web-server" {
       provider = "consul"
       address_mode = "auto"
 
+      # ── Traefik Consul Catalog: роуты создаются из этих тегов ──
+      tags = [
+        "traefik.enable=true",
+        "traefik.http.routers.subbox-web.rule=Host(`subbox.example.com`)",
+        "traefik.http.routers.subbox-web.entrypoints=websecure",
+        "traefik.http.routers.subbox-web.tls.certresolver=le",
+        "traefik.http.services.subbox-web.loadbalancer.server.port=8080",
+      ]
+
       check {
         type     = "http"
         path     = "/health"

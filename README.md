@@ -3,6 +3,12 @@
 Микросервисный кластер Nomad+Consul для SaaS-подписок.
 Мультирегиональный: EU + RU. Полностью на Rust.
 
+**Документация:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — полная техдокументация
+(архитектура, потоки данных, Traefik edge, runbook деплоя, безопасность).
+
+**Edge:** Traefik v3 (Consul Catalog) — конфиг в `infra/traefik/traefik.yml`,
+джоба в `infra/jobs/traefik.nomad`, роуты через теги сервиса web-server.
+
 ## Архитектура
 
 ```
