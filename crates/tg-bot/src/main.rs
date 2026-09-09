@@ -1,40 +1,69 @@
-// tg-bot: Telegram bot for audience acquisition and subscription distribution.
+// tg-bot: Telegram-бот платформы Subbox (главный бот) + фабрика ботов-инстансов
+// юзеров (osint-service style: юзер передаёт token своего бота главному —
+// и получает бота с дублирующим функционалом).
 // Runs in dc-eu. Connects to api-server (dc-ru) via Consul Connect mesh gateway.
 // API_GRPC_ADDR defaults to 127.0.0.1:9091 (sidecar localhost).
 //
 // JWT FLOW: after /start, bot calls api-server.IssueJwt and embeds the token
 // in the web link so web-server can authenticate the user.
 
+mod bots;
+mod handlers;
+mod kyc;
+
+use std::collections::HashMap;
+use std::sync::Arc;
 use teloxide::prelude::*;
 use teloxide::utils::command::BotCommands;
 use subbox_proto::subbox::api_service_client::ApiServiceClient;
-use subbox_proto::subbox::{
-    CreateReferralRequest, GetSubscriptionRequest,
-    IssueJwtRequest, ListContentRequest, RegisterTelegramUserRequest,
-    ValidateJwtRequest,
-};
+use tokio::sync::Mutex;
 use tonic::transport::Channel;
 
-/// Bot state: gRPC client to api-server.
+use bots::BotFarm;
+
+/// Контекст конкретного бота (главный или ребёнок). У каждого Dispatcher свой.
 #[derive(Clone)]
-struct BotState {
-    api: ApiServiceClient<Channel>,
-    web_url: String,
+pub struct BotContext {
+    /// UUID bot_instances; пусто для главного бота.
+    pub instance_id: String,
 }
+
+/// Общее состояние приложения: gRPC клиент + визарды + ферма ботов.
+pub struct AppState {
+    pub api: ApiServiceClient<Channel>,
+    pub web_url: String,
+    /// KYC-визарды: (instance_id, chat_id) -> сессия.
+    pub kyc: Mutex<HashMap<(String, i64), kyc::KycSession>>,
+    pub farm: BotFarm,
+}
+
+pub type SharedState = Arc<AppState>;
 
 #[derive(BotCommands, Clone)]
 #[command(rename_rule = "lowercase", description = "Subbox commands")]
 enum Command {
-    #[command(description = "Start and register")]
+    #[command(description = "Регистрация и приветствие")]
     Start,
-    #[command(description = "Get referral link with JWT auth")]
-    Referral,
-    #[command(description = "Available content")]
-    Content,
-    #[command(description = "Choose subscription plan")]
-    Subscribe,
-    #[command(description = "Get personal web link with JWT")]
+    #[command(description = "Профиль и верификация (ФИО, паспорт, фото...)")]
+    Profile,
+    #[command(description = "Заполнить анкету верификации")]
+    Fill,
+    #[command(description = "Личный кабинет на сайте (JWT-ссылка)")]
     Web,
+    #[command(description = "Реферальная ссылка")]
+    Referral,
+    #[command(description = "Доступный контент")]
+    Content,
+    #[command(description = "Тарифы подписки")]
+    Subscribe,
+    #[command(description = "Подключить своего бота: /mybot <token>")]
+    MyBot(String),
+    #[command(description = "Список моих ботов")]
+    MyBots,
+    #[command(description = "Отключить бота: /delbot <id>")]
+    DelBot(String),
+    #[command(description = "Отменить анкету")]
+    Cancel,
 }
 
 #[tokio::main]
@@ -45,187 +74,48 @@ async fn main() -> anyhow::Result<()> {
 
     let bot_token = std::env::var("BOT_TOKEN").expect("BOT_TOKEN is required");
     let api_addr = std::env::var("API_GRPC_ADDR")
-        .unwrap_or_else(|_| "http://127.0.0.1:9091".into());  // api-server sidecar
+        .unwrap_or_else(|_| "http://127.0.0.1:9091".into()); // api-server sidecar
     let web_url = std::env::var("WEB_URL")
         .unwrap_or_else(|_| "https://subbox.example.com".into());
 
     tracing::info!(%api_addr, "Connecting to api-server via mesh gateway");
 
-    let channel = Channel::from_shared(api_addr).unwrap().connect().await?;
+    let channel = Channel::from_shared(api_addr)?.connect().await?;
     let api = ApiServiceClient::new(channel);
-    let state = BotState { api, web_url };
 
+    let state: SharedState = Arc::new(AppState {
+        api,
+        web_url,
+        kyc: Mutex::new(HashMap::new()),
+        farm: BotFarm::new(),
+    });
+    // Токен главного бота нужен для скачивания файлов (getFile), присланных ему.
+    *state.farm.main_bot_token.lock().await = bot_token.clone();
+
+    // Поднимаем поллинг всех сохранённых ботов-инстансов (restart resilience).
+    bots::resume_all(&state).await;
+
+    // Главный бот.
     let bot = Bot::new(bot_token);
+    tracing::info!("Main bot polling started");
 
-    Command::repl(bot, move |bot, msg, cmd| {
-        let state = state.clone();
-        async move { handle_command(bot, msg, cmd, state).await }
-    })
-    .await;
+    let handler = teloxide::dptree::entry()
+        .branch(
+            Update::filter_message()
+                .filter_command::<Command>()
+                .endpoint(handlers::handle_command),
+        )
+        .branch(
+            Update::filter_message()
+                .endpoint(handlers::handle_plain_message),
+        );
 
-    Ok(())
-}
+    let mut dispatcher = Dispatcher::builder(bot, handler)
+        .dependencies(teloxide::dptree::deps![state.clone(), BotContext { instance_id: String::new() }])
+        .enable_ctrlc_handler()
+        .build();
 
-async fn handle_command(
-    bot: Bot,
-    msg: Message,
-    cmd: Command,
-    state: BotState,
-) -> ResponseResult<()> {
-    let user = msg.from.as_ref().unwrap();
-    let tg_id = user.id.to_string();
-    let username = user.username.clone().unwrap_or_default();
-
-    match cmd {
-        Command::Start => {
-            let mut api = state.api.clone();
-            // Регистрируем юзера через api-server
-            let created = api
-                .register_telegram_user(RegisterTelegramUserRequest {
-                    telegram_id: tg_id.clone(),
-                    username: username.clone(),
-                })
-                .await;
-
-            let text = match created {
-                Ok(resp) => format!(
-                    "Привет, @{}!\n\n\
-                     Ты зарегистрирован в Subbox.\n\
-                     ID: {}\n\n\
-                     /web — личный кабинет (с JWT-авторизацией)\n\
-                     /subscribe — оформить подписку\n\
-                     /referral — реферальная ссылка\n\
-                     /content — доступный контент",
-                    username,
-                    resp.into_inner().id
-                ),
-                Err(e) => format!("Ошибка регистрации: {e}"),
-            };
-            bot.send_message(msg.chat.id, text).await?;
-        }
-
-        // /web — выдаёт ссылку на web-frontend с встроенным JWT.
-        // Пользователь кликает и попадает в личный кабинет без логина/пароля.
-        Command::Web => {
-            let mut api = state.api.clone();
-            // Выпускаем JWT для этого юзера
-            let jwt_resp = api.issue_jwt(IssueJwtRequest { telegram_id: tg_id }).await;
-            match jwt_resp {
-                Ok(jwt) => {
-                    let token = jwt.into_inner().token;
-                    let link = format!("{}/auth?token={}", state.web_url, token);
-                    bot.send_message(
-                        msg.chat.id,
-                        format!("🔒 Личный кабинет:\n{link}\n\nСсылка действительна 30 дней."),
-                    ).await?;
-                }
-                Err(e) => {
-                    bot.send_message(msg.chat.id, format!("Сначала /start. Ошибка: {e}")).await?;
-                }
-            }
-        }
-
-        Command::Referral => {
-            let mut api = state.api.clone();
-            // Сначала получаем JWT (реферальная ссылка должна содержать токен)
-            let jwt_resp = api.issue_jwt(IssueJwtRequest { telegram_id: tg_id.clone() }).await;
-            match jwt_resp {
-                Ok(jwt) => {
-                    let token = jwt.into_inner().token;
-                    // Выпускаем реферальный код
-                    // Нужен user_id — получаем через JWT validation (через api)
-                    let auth = api
-                        .validate_jwt(subbox_proto::subbox::ValidateJwtRequest { token: token.clone() })
-                        .await;
-                    match auth {
-                        Ok(ctx) => {
-                            let user_id = ctx.into_inner().user.unwrap_or_default().id;
-                            let ref_resp = api
-                                .create_referral(CreateReferralRequest { referrer_id: user_id })
-                                .await;
-                            match ref_resp {
-                                Ok(r) => {
-                                    let code = r.into_inner().code;
-                                    // Ссылка содержит и referral code и JWT
-                                    let link = format!("{}/r/{}?token={}", state.web_url, code, token);
-                                    bot.send_message(
-                                        msg.chat.id,
-                                        format!("🔗 Реферальная ссылка:\n{link}\n\nДелись ей — получай бонусы!"),
-                                    ).await?;
-                                }
-                                Err(e) => {
-                                    bot.send_message(msg.chat.id, format!("Ошибка: {e}")).await?;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            bot.send_message(msg.chat.id, format!("Ошибка авторизации: {e}")).await?;
-                        }
-                    }
-                }
-                Err(e) => {
-                    bot.send_message(msg.chat.id, format!("Сначала /start. Ошибка: {e}")).await?;
-                }
-            }
-        }
-
-        Command::Content => {
-            let mut api = state.api.clone();
-            // Получаем JWT, затем запрашиваем контент
-            let jwt_resp = api.issue_jwt(IssueJwtRequest { telegram_id: tg_id }).await;
-            match jwt_resp {
-                Ok(jwt) => {
-                    let token = jwt.into_inner().token;
-                    let auth = api
-                        .validate_jwt(subbox_proto::subbox::ValidateJwtRequest { token })
-                        .await;
-                    match auth {
-                        Ok(ctx) => {
-                            let user_id = ctx.into_inner().user.unwrap_or_default().id;
-                            let content = api.list_content(ListContentRequest { user_id }).await;
-                            match content {
-                                Ok(c) => {
-                                    let items = c.into_inner().items;
-                                    if items.is_empty() {
-                                        bot.send_message(msg.chat.id, "Пока нет доступного контента.").await?;
-                                    } else {
-                                        let text: String = items
-                                            .iter()
-                                            .map(|c| format!("[{}] {}\n{}\n", c.tier, c.title, c.body))
-                                            .collect::<Vec<_>>()
-                                            .join("\n");
-                                        bot.send_message(msg.chat.id, text).await?;
-                                    }
-                                }
-                                Err(e) => { bot.send_message(msg.chat.id, format!("Ошибка: {e}")).await?; }
-                            }
-                        }
-                        Err(e) => { bot.send_message(msg.chat.id, format!("Ошибка: {e}")).await?; }
-                    }
-                }
-                Err(e) => {
-                    bot.send_message(msg.chat.id, format!("Сначала /start. Ошибка: {e}")).await?;
-                }
-            }
-        }
-
-        Command::Subscribe => {
-            use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
-            let keyboard = InlineKeyboardMarkup::new(vec![
-                vec![InlineKeyboardButton::url(
-                    "Pro — 299/mes",
-                    reqwest::Url::parse(&format!("{}/subscribe?plan=pro", state.web_url)).unwrap(),
-                )],
-                vec![InlineKeyboardButton::url(
-                    "VIP — 899/mes",
-                    reqwest::Url::parse(&format!("{}/subscribe?plan=vip", state.web_url)).unwrap(),
-                )],
-            ]);
-            bot.send_message(msg.chat.id, "Выбери тариф:")
-                .reply_markup(keyboard)
-                .await?;
-        }
-    }
+    dispatcher.dispatch().await;
 
     Ok(())
 }

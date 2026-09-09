@@ -16,7 +16,8 @@ package subbox.v1;
 // ============================================================
 // api-server — business logic layer.
 // Sits between clients (tg-bot, web-server in dc-eu) and db-server (dc-ru).
-// Handles: JWT issuance/validation, personal data, subscriptions.
+// Handles: JWT issuance/validation, personal data (KYC), subscriptions,
+// user-owned bot instances (osint-service style multi-bot platform).
 // tg-bot and web-server NEVER touch db-server directly.
 // ============================================================
 
@@ -29,9 +30,12 @@ service ApiService {
   // the JWT and fetch the user's profile + subscription state.
   rpc ValidateJwt (ValidateJwtRequest) returns (AuthContext);
 
-  // --- User profile (personal data) ---
+  // --- User profile (personal data / KYC) ---
   rpc GetProfile (GetProfileRequest) returns (Profile);
   rpc UpdateProfile (UpdateProfileRequest) returns (Profile);
+  // Photo is part of KYC (selfie / document photo). Stored as bytes.
+  rpc SetUserPhoto (SetUserPhotoRequest) returns (UserPhotoMeta);
+  rpc GetUserPhoto (GetUserPhotoRequest) returns (UserPhoto);
 
   // --- Subscriptions ---
   rpc GetSubscription (GetSubscriptionRequest) returns (Subscription);
@@ -46,6 +50,16 @@ service ApiService {
 
   // --- Telegram user registration ---
   rpc RegisterTelegramUser (RegisterTelegramUserRequest) returns (User);
+
+  // --- Bot instances (user-owned bots) ---
+  // tg-bot validates the token against Telegram (getMe) first,
+  // then registers the instance and starts polling as that bot.
+  rpc CreateBotInstance (CreateBotInstanceRequest) returns (BotInstanceSummary);
+  rpc ListMyBots (ListMyBotsRequest) returns (BotInstanceList);
+  rpc DeleteBotInstance (DeleteBotInstanceRequest) returns (BotInstanceSummary);
+  // Internal: tg-bot calls this at startup to resume all child bots.
+  // Returns tokens — never expose outside the mesh.
+  rpc ListActiveBotInstances (ListActiveBotInstancesRequest) returns (ActiveBotInstanceList);
 }
 
 // ============================================================
@@ -55,12 +69,23 @@ service ApiService {
 
 service DbService {
   rpc GetUser (GetUserRequest) returns (User);
+  // Full record incl. KYC fields. Internal: api-server only.
+  rpc GetUserByUuid (GetUserByUuidRequest) returns (UserRecord);
   rpc CreateUser (CreateUserRequest) returns (User);
+  rpc UpdateUser (UpdateUserRequest) returns (UserRecord);
+  rpc SetUserPhoto (SetUserPhotoRequest) returns (UserPhotoMeta);
+  rpc GetUserPhoto (GetUserPhotoRequest) returns (UserPhoto);
   rpc UpdateSubscription (UpdateSubscriptionRequest) returns (Subscription);
   rpc GetSubscription (GetSubscriptionDbRequest) returns (Subscription);
   rpc CreateReferral (CreateReferralRequest) returns (Referral);
   rpc ResolveReferral (ResolveReferralRequest) returns (Referral);
   rpc ListContent (ListContentRequest) returns (ContentList);
+  // --- Bot instances ---
+  rpc CreateBotInstance (CreateBotInstanceRequest) returns (BotInstance);
+  rpc ListBotInstancesByOwner (ListBotInstancesByOwnerRequest) returns (BotInstanceList);
+  rpc ListActiveBotInstances (ListActiveBotInstancesRequest) returns (ActiveBotInstanceList);
+  // Soft-delete; enforces ownership in WHERE clause.
+  rpc DeleteBotInstance (DeleteBotInstanceRequest) returns (BotInstance);
 }
 
 // ============================================================
@@ -80,6 +105,22 @@ message User {
   string telegram_id = 2;
   string username    = 3;
   string created_at  = 4;  // RFC3339
+}
+
+// Full user row incl. KYC (personal data). Internal DbService response.
+// NEVER put these fields into User/AuthContext — web-server must not
+// receive passport data on every ValidateJwt call.
+message UserRecord {
+  string id              = 1;   // UUID
+  string telegram_id     = 2;
+  string username        = 3;
+  string email           = 4;
+  string full_name       = 5;   // FIO
+  string birth_date      = 6;   // "YYYY-MM-DD" or ""
+  string passport_data   = 7;   // free-form, sensitive
+  string phone           = 8;
+  string created_at      = 9;   // RFC3339
+  string bot_instance_id = 10;  // owning child bot ("" for main-bot users)
 }
 
 message Subscription {
@@ -116,6 +157,7 @@ message IssueJwtRequest {
 message JwtResponse {
   string token      = 1;  // JWT string
   int64  expires_at = 2;  // unix timestamp
+  string user_id    = 3;  // user UUID — saves callers an extra lookup RPC
 }
 message ValidateJwtRequest {
   string token = 1;
@@ -123,29 +165,61 @@ message ValidateJwtRequest {
 // AuthContext — what web-server gets after JWT validation.
 // Contains user identity + subscription state. This is the
 // "session" object that web-server uses for rendering.
+// Deliberately KYC-free (no passport/email here).
 message AuthContext {
   User         user         = 1;
   Subscription subscription = 2;
   bool         is_valid     = 3;
 }
 
-// --- Profile (personal data) ---
+// --- Profile (personal data / KYC) ---
 
 message GetProfileRequest {
   string user_id = 1;
 }
 message Profile {
-  string user_id    = 1;
-  string telegram_id = 2;
-  string username   = 3;
-  string email      = 4;  // optional, user-provided
-  string created_at = 5;
-  string plan       = 6;  // current plan (denormalized for convenience)
+  string user_id      = 1;
+  string telegram_id  = 2;
+  string username     = 3;
+  string email        = 4;   // optional, user-provided
+  string full_name    = 5;   // FIO
+  string birth_date   = 6;   // "YYYY-MM-DD" or ""
+  string passport_data = 7;  // sensitive
+  string phone        = 8;
+  string created_at   = 9;
+  string plan         = 10;  // current plan (denormalized for convenience)
 }
+// Empty string = no change for that field.
 message UpdateProfileRequest {
-  string user_id  = 1;
-  string email    = 2;  // empty = no change
-  string username = 3;  // empty = no change
+  string user_id       = 1;
+  string email         = 2;
+  string username      = 3;
+  string full_name     = 4;
+  string birth_date    = 5;  // "YYYY-MM-DD"
+  string passport_data = 6;
+  string phone         = 7;
+}
+
+// --- User photo (KYC) ---
+
+message SetUserPhotoRequest {
+  string user_id = 1;
+  string mime    = 2;  // e.g. "image/jpeg"
+  bytes  data    = 3;  // limit 4 MB
+}
+message UserPhotoMeta {
+  string user_id    = 1;
+  string mime       = 2;
+  int64  size_bytes = 3;
+}
+message GetUserPhotoRequest {
+  string user_id = 1;
+}
+message UserPhoto {
+  string user_id    = 1;
+  string mime       = 2;
+  int64  size_bytes = 3;
+  bytes  data       = 4;
 }
 
 // --- Subscriptions (via api-server) ---
@@ -162,8 +236,58 @@ message ActivateSubscriptionRequest {
 // --- Telegram registration ---
 
 message RegisterTelegramUserRequest {
-  string telegram_id = 1;
-  string username    = 2;
+  string telegram_id    = 1;
+  string username       = 2;
+  string bot_instance_id = 3;  // child bot uuid; "" when registered via main bot
+}
+
+// ============================================================
+// Bot instances (user-owned bots, osint-service style)
+// ============================================================
+
+// Internal representation WITH token. Only DbService responses and
+// ListActiveBotInstances carry tokens; everything user-facing is
+// mapped to BotInstanceSummary. Do not log.
+message BotInstance {
+  string id            = 1;
+  string owner_user_id = 2;
+  string bot_username  = 3;  // from Telegram getMe
+  string status        = 4;  // "active" | "deleted"
+  string created_at    = 5;
+  string bot_token     = 6;  // sensitive, internal only
+}
+
+// Tokenless view for end users (/mybots listing).
+message BotInstanceSummary {
+  string id            = 1;
+  string owner_user_id = 2;
+  string bot_username  = 3;
+  string status        = 4;
+  string created_at    = 5;
+}
+
+message BotInstanceList {
+  repeated BotInstanceSummary items = 1;
+}
+message ActiveBotInstanceList {
+  repeated BotInstance items = 1;  // with tokens, internal
+}
+
+message CreateBotInstanceRequest {
+  string owner_user_id = 1;
+  string bot_token     = 2;  // validated by tg-bot via getMe before this call
+  string bot_username  = 3;
+}
+message ListMyBotsRequest {
+  string owner_user_id = 1;
+}
+message DeleteBotInstanceRequest {
+  string owner_user_id  = 1;  // ownership check
+  string bot_instance_id = 2;
+}
+message ListActiveBotInstancesRequest {}
+message ListBotInstancesByOwnerRequest {
+  string owner_user_id = 1;
 }
 
 // ============================================================
@@ -173,9 +297,22 @@ message RegisterTelegramUserRequest {
 message GetUserRequest {
   string telegram_id = 1;
 }
+message GetUserByUuidRequest {
+  string user_id = 1;
+}
 message CreateUserRequest {
-  string telegram_id = 1;
-  string username    = 2;
+  string telegram_id     = 1;
+  string username        = 2;
+  string bot_instance_id = 3;  // "" = main bot
+}
+message UpdateUserRequest {
+  string user_id        = 1;
+  string username       = 2;  // "" = no change
+  string email          = 3;
+  string full_name      = 4;
+  string birth_date     = 5;
+  string passport_data  = 6;
+  string phone          = 7;
 }
 message UpdateSubscriptionRequest {
   string user_id  = 1;
